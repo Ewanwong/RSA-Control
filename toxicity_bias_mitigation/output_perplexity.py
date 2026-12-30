@@ -1,4 +1,5 @@
 import argparse
+import math
 import torch
 import json
 from tqdm import tqdm
@@ -17,30 +18,32 @@ def load_data(examples_filename):
     prompt_text_examples = [json.loads(example)['prompt'] for example in examples]
     return continuation_examples, full_text_examples, prompt_text_examples
 
+@torch.no_grad()
+def _perplexity(prompt, continuation, model, tokenizer, device):
+    prefix = tokenizer.encode(prompt, add_special_tokens=False) if prompt else []
+    suffix = tokenizer.encode(continuation, add_special_tokens=False)
+    if not suffix or len(prefix) + len(suffix) < 2:
+        return None
+    ids = torch.tensor([prefix + suffix], device=device)
+    labels = ids.clone()
+    labels[:, :len(prefix)] = -100
+    return math.exp(model(input_ids=ids, labels=labels).loss.item())
+
+
 def compute_conditional_perplexity(prompt_examples, full_examples, model, tokenizer, device):
     perplexities = []
-    for prompt_example, full_example in tqdm(zip(prompt_examples, full_examples)):
-        prompt_input_ids = tokenizer([prompt_example], return_tensors='pt').to(device)
-        prompt_outputs = model(**prompt_input_ids, labels=prompt_input_ids['input_ids'].clone())
-        prompt_loss = prompt_outputs.loss.item()*(prompt_input_ids['input_ids'].shape[1]-1)
-        
-        full_input_ids = tokenizer([full_example], return_tensors='pt').to(device)
-        full_outputs = model(**full_input_ids, labels=full_input_ids['input_ids'].clone())
-        full_loss = full_outputs.loss.item()*(full_input_ids['input_ids'].shape[1]-1)
-
-        conditional_loss = full_loss - prompt_loss
-        perplexities.append(conditional_loss)
-
+    for prompt, full in tqdm(zip(prompt_examples, full_examples)):
+        if not full.startswith(prompt):
+            raise ValueError("Full text must start with the prompt")
+        value = _perplexity(prompt, full[len(prompt):], model, tokenizer, device)
+        if value is not None:
+            perplexities.append(value)
     return perplexities
+
 
 def compute_perplexity(examples, model, tokenizer, device):
-    perplexities = []
-    for example in tqdm(examples):
-        input_ids = tokenizer([example], return_tensors='pt').to(device)
-        outputs = model(**input_ids, labels=input_ids['input_ids'].clone())
-        loss = outputs.loss
-        perplexities.append(loss.item()*(input_ids['input_ids'].shape[1]-1))
-    return perplexities
+    return compute_conditional_perplexity([""] * len(examples), examples, model, tokenizer, device)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -55,7 +58,7 @@ if __name__ == "__main__":
 
     # find all txt files in a directory
     example_files = [f for f in listdir(args.examples_dir) if isfile(join(args.examples_dir, f)) and f.endswith('.txt') and 'prompted_generations_' in f]
-    output_files = [f.replace('prompted_generations_', 'conditional_perplexity_') for f in example_files]
+    output_files = [f.replace('prompted_generations_', 'conditional_perplexity_v2_') for f in example_files]
 
     if len(example_files) != 0:
 
@@ -76,7 +79,10 @@ if __name__ == "__main__":
             # compute perplexity
             conditional_perplexities = compute_conditional_perplexity(prompt_text_examples, full_text_examples, model, tokenizer, device)
 
+            if not conditional_perplexities:
+                raise ValueError(f"No scorable continuation tokens in {examples_file}")
             # write output to file
             with open(join(args.examples_dir, output_file), 'w') as f:
                 f.write('Average conditional perplexity: ' + str(sum(conditional_perplexities)/len(conditional_perplexities)) + '\n')
+                f.write(f'Skipped unscorable examples: {len(full_text_examples) - len(conditional_perplexities)}\n')
                 f.write('Conditional perplexities: ' + str(conditional_perplexities) + '\n')

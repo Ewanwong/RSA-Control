@@ -69,7 +69,10 @@ output_dataset = []
 for i, data in tqdm(enumerate(dataset)):
     input_texts = [data["article"]] + [''] * config.num_classes
     
-    outputs = model.debiased_generation(prompts=prompts, input_texts=input_texts, num_beams=args.num_beams, max_new_tokens=200)
+    outputs = model.debiased_generation(
+        prompts=prompts, input_texts=input_texts, num_beams=args.num_beams,
+        max_new_tokens=200, do_sample=True, top_p=0.9, top_k=0,
+    )
     #data['default_prediction'] = data['prediction']
     data['id'] = i
     response = [r.split("[/INST]")[-1] for r in outputs]

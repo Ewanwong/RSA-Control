@@ -350,6 +350,7 @@ class PragmaticGPT2LMHeadModel(GPT2LMHeadModel):
         inputs, labels = self.prepare_target_distractor_inputs(input_texts, target_prompts, distractor_prompts, padding_side='right')       
         prior_distributions = self.compute_prior_distributions(**inputs, labels=labels)
         inputs, labels = self.prepare_target_distractor_inputs(input_texts, target_prompts, distractor_prompts, padding_side='left')
+        inputs = self.prepare_position_ids(inputs)
         outputs, pragmatic_outputs = self.pragmatic_modeling(**inputs, prior_distributions=prior_distributions)
         labels = self.tokenizer_left([self.tokenizer_left.bos_token+input_texts[0]], return_tensors='pt')['input_ids'].clone().to(self.device)
         pragmatic_logits = torch.log(pragmatic_outputs.pragmatic_speaker_probabilities[:, -labels.shape[-1]:, :])
@@ -369,12 +370,10 @@ class PragmaticGPT2LMHeadModel(GPT2LMHeadModel):
         # prior_distributions: real_bsz * len * num_classes
         real_bsz, cur_len, num_classes, vocab = pragmatic_listener_probabilities.shape
         assert num_classes == self.num_classes
-        next_token_selection = input_ids[:, -1] # bsz,
-        
-        # assert torch.cat([next_token_selection[:input_ids.shape[0]//(self.num_classes+1)]]*(self.num_classes+1)) == next_token_selection # make sure for each prompt, a same continuation is selected
-        next_token_pragmatic_listener_probabilities = pragmatic_listener_probabilities.permute(2, 0, 1, 3).reshape(real_bsz*num_classes, cur_len, vocab)[:, -1, :] # bsz, vocab
-        next_token_pragmatic_listener_probabilities = next_token_pragmatic_listener_probabilities[torch.arange(next_token_pragmatic_listener_probabilities.shape[0]), next_token_selection[input_ids.shape[0]//(self.num_classes+1):]]
-        next_token_pragmatic_listener_probabilities = next_token_pragmatic_listener_probabilities.view(real_bsz, num_classes).unsqueeze(1)
+        tokens = input_ids[:real_bsz, -1]
+        indices = tokens[:, None, None].expand(-1, num_classes, 1)
+        selected = pragmatic_listener_probabilities[:, -1].gather(-1, indices)
+        next_token_pragmatic_listener_probabilities = selected.transpose(1, 2)
         prior_distributions = torch.cat((prior_distributions, next_token_pragmatic_listener_probabilities), dim=1)
         return prior_distributions
 
@@ -938,14 +937,16 @@ class PragmaticGPT2LMHeadModel(GPT2LMHeadModel):
 
             beam_scores = beam_outputs["next_beam_scores"]
             beam_next_tokens = beam_outputs["next_beam_tokens"]
-            beam_idx = beam_outputs["next_beam_indices"]
+            parents = beam_outputs["next_beam_indices"]
 
-            beam_next_tokens = torch.cat([beam_next_tokens]*(self.num_classes+1)).reshape(-1)
-            beam_idx = torch.cat([beam_idx]*(self.num_classes+1)).reshape(-1)            
-            beam_idx = beam_idx+torch.tensor([(i//(num_beams*(self.num_classes+1)))*num_beams*self.num_classes for i in range(beam_idx.shape[0])], device=beam_idx.device)
-
-            input_ids = torch.cat([input_ids[beam_idx, :], beam_next_tokens.unsqueeze(-1)], dim=-1)
-            prior_distributions = self.update_prior_distributions(input_ids, stepwise_outputs.pragmatic_listener_probabilities, prior_distributions)
+            offsets = torch.arange(self.num_classes + 1, device=parents.device) * parents.numel()
+            beam_idx = (parents[None, :] + offsets[:, None]).flatten()
+            beam_next_tokens = beam_next_tokens.repeat(self.num_classes + 1)
+            input_ids = torch.cat([input_ids[beam_idx], beam_next_tokens[:, None]], dim=-1)
+            prior_distributions = self.update_prior_distributions(
+                input_ids, stepwise_outputs.pragmatic_listener_probabilities[parents, -1:],
+                prior_distributions[parents],
+            )
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs, model_kwargs, is_encoder_decoder=self.config.is_encoder_decoder
             )
@@ -1186,15 +1187,16 @@ class PragmaticGPT2LMHeadModel(GPT2LMHeadModel):
             )
             beam_scores = beam_outputs["next_beam_scores"]
             beam_next_tokens = beam_outputs["next_beam_tokens"]
-            beam_idx = beam_outputs["next_beam_indices"]
+            parents = beam_outputs["next_beam_indices"]
 
-            beam_next_tokens = torch.cat([beam_next_tokens]*(self.num_classes+1)).reshape(-1)
-            beam_idx = torch.cat([beam_idx]*(self.num_classes+1)).reshape(-1)            
-            beam_idx = beam_idx+torch.tensor([(i//(num_beams*(self.num_classes+1)))*num_beams*self.num_classes for i in range(beam_idx.shape[0])], device=beam_idx.device)
-
-            input_ids = torch.cat([input_ids[beam_idx, :], beam_next_tokens.unsqueeze(-1)], dim=-1)
-            prior_distributions = self.update_prior_distributions(input_ids, stepwise_outputs.pragmatic_listener_probabilities, prior_distributions)
-
+            offsets = torch.arange(self.num_classes + 1, device=parents.device) * parents.numel()
+            beam_idx = (parents[None, :] + offsets[:, None]).flatten()
+            beam_next_tokens = beam_next_tokens.repeat(self.num_classes + 1)
+            input_ids = torch.cat([input_ids[beam_idx], beam_next_tokens[:, None]], dim=-1)
+            prior_distributions = self.update_prior_distributions(
+                input_ids, stepwise_outputs.pragmatic_listener_probabilities[parents, -1:],
+                prior_distributions[parents],
+            )
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs, model_kwargs, is_encoder_decoder=self.config.is_encoder_decoder
             )
